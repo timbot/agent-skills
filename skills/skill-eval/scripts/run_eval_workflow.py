@@ -281,16 +281,27 @@ def run_deterministic_checks(output: str, case: dict, custom_mod) -> list[dict]:
 # Helpers: Model Backend Execution (Antigravity agent() OR OpenAI-compat HTTP)
 # ---------------------------------------------------------------------------
 
-def _openai_chat_sync(base_url: str, model_name: str, api_key: str, system_prompt: str, user_prompt: str) -> str:
+def _openai_chat_sync(
+    base_url: str,
+    model_name: str,
+    api_key: str,
+    system_prompt: str,
+    user_prompt: str,
+    max_tokens: int = 8192,
+    extra_body: dict | None = None,
+) -> str:
     url = base_url.rstrip("/") + "/chat/completions"
     payload = {
         "model": model_name,
         "temperature": 0.2,
+        "max_tokens": max_tokens,
         "messages": [
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_prompt},
         ],
     }
+    if extra_body:
+        payload.update(extra_body)
     headers = {"Content-Type": "application/json"}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
@@ -300,9 +311,31 @@ def _openai_chat_sync(base_url: str, model_name: str, api_key: str, system_promp
         headers=headers,
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=240) as resp:
+    with urllib.request.urlopen(req, timeout=360) as resp:
         data = json.loads(resp.read().decode("utf-8"))
-    return data["choices"][0]["message"]["content"]
+    msg = data["choices"][0]["message"]
+    content = (msg.get("content") or "").strip()
+    if content:
+        return content
+    # Fallback for reasoning models that exhaust max_tokens inside `reasoning` / `reasoning_content`
+    return (msg.get("reasoning") or msg.get("reasoning_content") or "").strip()
+
+
+def _parse_openai_spec(model_spec: str) -> tuple[str, str, str]:
+    parts = model_spec[len("openai:") :].split("::")
+    if len(parts) < 2:
+        raise ValueError(
+            f"Invalid openai model spec {model_spec!r}; expected 'openai:<base_url>::<model>[::env:<VAR>]'"
+        )
+    base_url, model_name = parts[0], parts[1]
+    api_key = ""
+    if len(parts) >= 3 and parts[2].startswith("env:"):
+        api_key = os.environ.get(parts[2][4:], "")
+    return base_url, model_name, api_key
+
+
+_OPENAI_SEM: asyncio.Semaphore | None = None
+_OPENAI_MAX_TOKENS: int = 8192
 
 
 async def run_executor(variant: dict, role: str, system_block: str, user_prompt: str) -> dict:
@@ -329,19 +362,34 @@ async def run_executor(variant: dict, role: str, system_block: str, user_prompt:
         return {"output": str(out), "elapsed_s": elapsed}
 
     elif model_spec.startswith("openai:"):
-        parts = model_spec[len("openai:") :].split("::")
-        if len(parts) < 2:
-            raise ValueError(
-                f"Invalid openai model spec {model_spec!r}; expected 'openai:<base_url>::<model>[::env:<VAR>]'"
+        base_url, model_name, api_key = _parse_openai_spec(model_spec)
+        extra_body = variant.get("extra_body") or None
+        if _OPENAI_SEM is not None:
+            async with _OPENAI_SEM:
+                t0 = time.monotonic()
+                out = await asyncio.to_thread(
+                    _openai_chat_sync,
+                    base_url,
+                    model_name,
+                    api_key,
+                    system_block,
+                    user_prompt,
+                    _OPENAI_MAX_TOKENS,
+                    extra_body,
+                )
+                elapsed = round(time.monotonic() - t0, 2)
+        else:
+            out = await asyncio.to_thread(
+                _openai_chat_sync,
+                base_url,
+                model_name,
+                api_key,
+                system_block,
+                user_prompt,
+                _OPENAI_MAX_TOKENS,
+                extra_body,
             )
-        base_url, model_name = parts[0], parts[1]
-        api_key = ""
-        if len(parts) >= 3 and parts[2].startswith("env:"):
-            api_key = os.environ.get(parts[2][4:], "")
-        out = await asyncio.to_thread(
-            _openai_chat_sync, base_url, model_name, api_key, system_block, user_prompt
-        )
-        elapsed = round(time.monotonic() - t0, 2)
+            elapsed = round(time.monotonic() - t0, 2)
         return {"output": str(out), "elapsed_s": elapsed}
 
     else:
@@ -359,6 +407,9 @@ trials = int(args.get("trials", 1))
 judge_model = args.get("judge_model", "flash")
 debiased = bool(args.get("debiased", True))
 run_triggers_flag = bool(args.get("run_triggers", True))
+openai_concurrency = max(1, int(args.get("openai_concurrency", 1)))
+_OPENAI_SEM = asyncio.Semaphore(openai_concurrency)
+_OPENAI_MAX_TOKENS = max(256, int(args.get("openai_max_tokens", 8192)))
 extra_skill_dirs = [Path(p).expanduser().resolve() for p in (args.get("extra_skill_dirs") or [])]
 case_id_filter = set(args["case_ids"]) if args.get("case_ids") else None
 report_path = Path(args["report_path"]).expanduser().resolve() if args.get("report_path") else None
@@ -645,15 +696,44 @@ if run_triggers_flag and triggers_file.exists():
                 f"=== USER PROMPT ===\n{tp['prompt']}\n\n"
                 "Return JSON via `finish`."
             )
-            # Use variant model if Antigravity tier, else judge_model
             mspec = variant.get("model", "agy:inherit")
-            mtier = mspec[4:] if mspec.startswith("agy:") else judge_model
-            res = await agent(
-                prompt,
-                schema=TRIGGER_SCHEMA,
-                role=f"Trigger {vkey} [{tp['id']}]",
-                model=mtier,
-            )
+            if mspec.startswith("openai:"):
+                base_url, model_name, api_key = _parse_openai_spec(mspec)
+                oai_prompt = (
+                    "Return ONLY a JSON object with keys `activate_skills` (array of skill name strings) "
+                    "and `reason` (short string). No markdown fences, no extra prose.\n\n"
+                    f"=== AVAILABLE SKILLS ===\n{catalog}\n\n"
+                    f"=== USER PROMPT ===\n{tp['prompt']}"
+                )
+                extra_body = variant.get("extra_body") or None
+                async with _OPENAI_SEM:
+                    raw = await asyncio.to_thread(
+                        _openai_chat_sync,
+                        base_url,
+                        model_name,
+                        api_key,
+                        "You are an agent skill router. Output strict JSON only.",
+                        oai_prompt,
+                        1024,
+                        extra_body,
+                    )
+                m = re.search(r"\{.*\}", raw, re.DOTALL)
+                try:
+                    parsed = json.loads(m.group(0) if m else raw)
+                except Exception:
+                    parsed = {"activate_skills": [], "reason": f"Unparseable JSON: {raw[:120]}"}
+                res = {
+                    "activate_skills": parsed.get("activate_skills") or [],
+                    "reason": str(parsed.get("reason") or ""),
+                }
+            else:
+                mtier = mspec[4:] if mspec.startswith("agy:") else judge_model
+                res = await agent(
+                    prompt,
+                    schema=TRIGGER_SCHEMA,
+                    role=f"Trigger {vkey} [{tp['id']}]",
+                    model=mtier,
+                )
             activated = target_name in [s.strip() for s in res["activate_skills"]]
             expected = bool(tp["should_trigger"])
             return {
