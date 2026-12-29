@@ -17,6 +17,7 @@ regresses** agent behavior — using zero external dependencies and zero side
 effects on live tools or hardware.
 
 - Workflow runner: [run_eval_workflow.py](./scripts/run_eval_workflow.py)
+- Optional MLflow REST logger (zero-dependency): [mlflow_logger.py](./scripts/mlflow_logger.py)
 - Eval suite file schema: [eval-schema.md](./references/eval-schema.md)
 
 ---
@@ -109,6 +110,7 @@ or symlinks to an absolute path first) with an `Args` JSON payload:
 - **Local vs. Cloud LLM:** Keep `skill_ref: "working"` on both; set `variant_a.model = "openai:http://localhost:11434/v1::qwen3:32b"` and `variant_b.model = "agy:inherit"`.
 - **Consistency check (`pass^3`):** Set `"trials": 3` (recommended for safety-critical skills before committing or shipping).
 - **Paired/stacked skill eval:** Pass `"extra_skill_dirs": ["/abs/path/to/generic-skill"]` (and optional `extra_skill_ref` per variant) when testing a personal overlay alongside its generic base skill.
+- **Optional MLflow tracking (zero-dependency):** Pass `"mlflow_tracking_uri": "http://localhost:5000"` (or set `MLFLOW_TRACKING_URI`) to log params, metrics, `scorecard.md`, `results.json`, and an MLflow Evaluation table (`eval_results_table.json`) via stdlib HTTP REST (`--serve-artifacts` compatible). You can also backfill saved `.json` scorecards later with `python3 scripts/mlflow_logger.py --tracking-uri <url> <report.json>`.
 
 ### 3. Review the Scorecard & Regressions
 

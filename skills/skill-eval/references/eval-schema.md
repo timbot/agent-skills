@@ -137,6 +137,11 @@ def check_deploy_manifest(output: str, case: dict) -> tuple[bool, str]:
 | `variant_b` | `object` | **required** | Same schema as `variant_a`. |
 | `openai_concurrency` | `int` | `1` | Max concurrent requests to `openai:` endpoints (keep `1` for local single-GPU / MLX / Ollama servers). |
 | `openai_max_tokens` | `int` | `8192` | `max_tokens` passed to `openai:` chat completions (keep generous for reasoning models). |
+| `openai_timeout` | `int` | `600` | Per-request HTTP timeout in seconds for `openai:` endpoints. |
+| `mlflow_tracking_uri` | `string` | `null` | Optional MLflow server URL (falls back to `MLFLOW_TRACKING_URI`). Logs params, metrics, `scorecard.md`, `results.json`, and `eval_results_table.json` over stdlib REST (`--serve-artifacts` compatible). |
+| `mlflow_experiment` | `string` | `skill-eval/<skill>` | Optional MLflow experiment name override. |
+| `mlflow_run_name` | `string` | auto | Optional MLflow run name override. |
+| `mlflow_params` / `mlflow_metrics` / `mlflow_tags` | `object` | `{}` | Optional extra key/value metadata merged into the MLflow run (e.g., `{"warm_tok_s": 66.7}`). |
 | `extra_skill_dirs` | `string[]` | `[]` | Optional companion skills injected alongside the primary skill (e.g., generic base skill when evaluating a personal overlay). Each variant may optionally set `"extra_skill_ref"` (defaults to `"working"`). |
 | `case_ids` | `string[]` | `null` | Optional subset of case IDs to run (defaults to all cases in `eval/cases.json`). |
 | `trials` | `int` | `1` | Trials per `(case, variant)`. Use `3` to compute `pass^3` consistency. |

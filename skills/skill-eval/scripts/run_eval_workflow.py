@@ -289,6 +289,7 @@ def _openai_chat_sync(
     user_prompt: str,
     max_tokens: int = 8192,
     extra_body: dict | None = None,
+    timeout_s: int = 600,
 ) -> str:
     url = base_url.rstrip("/") + "/chat/completions"
     payload = {
@@ -311,7 +312,7 @@ def _openai_chat_sync(
         headers=headers,
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=360) as resp:
+    with urllib.request.urlopen(req, timeout=timeout_s) as resp:
         data = json.loads(resp.read().decode("utf-8"))
     msg = data["choices"][0]["message"]
     content = (msg.get("content") or "").strip()
@@ -336,6 +337,7 @@ def _parse_openai_spec(model_spec: str) -> tuple[str, str, str]:
 
 _OPENAI_SEM: asyncio.Semaphore | None = None
 _OPENAI_MAX_TOKENS: int = 8192
+_OPENAI_TIMEOUT_S: int = 600
 
 
 async def run_executor(variant: dict, role: str, system_block: str, user_prompt: str) -> dict:
@@ -376,6 +378,7 @@ async def run_executor(variant: dict, role: str, system_block: str, user_prompt:
                     user_prompt,
                     _OPENAI_MAX_TOKENS,
                     extra_body,
+                    _OPENAI_TIMEOUT_S,
                 )
                 elapsed = round(time.monotonic() - t0, 2)
         else:
@@ -388,6 +391,7 @@ async def run_executor(variant: dict, role: str, system_block: str, user_prompt:
                 user_prompt,
                 _OPENAI_MAX_TOKENS,
                 extra_body,
+                _OPENAI_TIMEOUT_S,
             )
             elapsed = round(time.monotonic() - t0, 2)
         return {"output": str(out), "elapsed_s": elapsed}
@@ -410,6 +414,15 @@ run_triggers_flag = bool(args.get("run_triggers", True))
 openai_concurrency = max(1, int(args.get("openai_concurrency", 1)))
 _OPENAI_SEM = asyncio.Semaphore(openai_concurrency)
 _OPENAI_MAX_TOKENS = max(256, int(args.get("openai_max_tokens", 8192)))
+_OPENAI_TIMEOUT_S = max(30, int(args.get("openai_timeout", 600)))
+mlflow_tracking_uri = (
+    str(args.get("mlflow_tracking_uri") or os.environ.get("MLFLOW_TRACKING_URI") or "").strip()
+)
+mlflow_experiment = args.get("mlflow_experiment") or None
+mlflow_run_name = args.get("mlflow_run_name") or None
+mlflow_tags = dict(args.get("mlflow_tags") or {})
+mlflow_metrics = dict(args.get("mlflow_metrics") or {})
+mlflow_params = dict(args.get("mlflow_params") or {})
 extra_skill_dirs = [Path(p).expanduser().resolve() for p in (args.get("extra_skill_dirs") or [])]
 case_id_filter = set(args["case_ids"]) if args.get("case_ids") else None
 report_path = Path(args["report_path"]).expanduser().resolve() if args.get("report_path") else None
@@ -906,24 +919,55 @@ if trigger_summary:
 
 report_md = "\n".join(lines) + "\n"
 
+result_payload = {
+    "args": args,
+    "stats_a": stats_a,
+    "stats_b": stats_b,
+    "comparisons": comparisons,
+    "trigger_summary": trigger_summary,
+    "executions": exec_results,
+}
+
 if report_path:
     report_path.parent.mkdir(parents=True, exist_ok=True)
     report_path.write_text(report_md, encoding="utf-8")
     json_path = report_path.with_suffix(".json")
     json_path.write_text(
-        json.dumps(
-            {
-                "args": args,
-                "stats_a": stats_a,
-                "stats_b": stats_b,
-                "comparisons": comparisons,
-                "trigger_summary": trigger_summary,
-                "executions": exec_results,
-            },
-            indent=2,
-        ),
+        json.dumps(result_payload, indent=2),
         encoding="utf-8",
     )
     log(f"Wrote scorecard to {report_path} and raw results to {json_path}")
+
+if mlflow_tracking_uri:
+    try:
+        candidates = []
+        if "__file__" in globals():
+            candidates.append(Path(globals()["__file__"]).resolve().parent / "mlflow_logger.py")
+        candidates.append(
+            Path("~/.gemini/config/skills/skill-eval/scripts/mlflow_logger.py").expanduser().resolve()
+        )
+        logger_path = next((p for p in candidates if p.exists()), None)
+        if logger_path is None:
+            raise FileNotFoundError(f"mlflow_logger.py not found in {candidates}")
+        spec = importlib.util.spec_from_file_location("skill_eval_mlflow_logger", logger_path)
+        if spec and spec.loader:
+            ml_mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(ml_mod)
+            ml_info = ml_mod.log_eval_result_to_mlflow(
+                mlflow_tracking_uri,
+                result_payload,
+                report_md,
+                experiment_name=mlflow_experiment,
+                run_name=mlflow_run_name,
+                extra_params=mlflow_params,
+                extra_metrics=mlflow_metrics,
+                extra_tags=mlflow_tags,
+            )
+            log(
+                f"Logged eval run to MLflow: {ml_info['run_url']} "
+                f"(artifacts: {ml_info['artifacts_uploaded'] or 'none'})"
+            )
+    except Exception as exc:
+        log(f"WARNING: MLflow logging failed (non-fatal): {exc}")
 
 print(report_md)
